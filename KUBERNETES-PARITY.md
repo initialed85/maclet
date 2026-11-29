@@ -70,6 +70,29 @@ that capability in two stages:
   is a node-operator checklist: maclet writes it to the node log once per distinct
   paragraph (a negative capability answer is re-probed every few minutes, and the
   checklist is long), and never puts it in a Pod's status.
+- The mount route is read from what Macker publishes rather than from a copy this repository
+  keeps. `macker volumes --format json` carries `helpers` (what it resolved), `search_paths`
+  (the order it searched), `nullfs_bundles`, `nullfs_bundle_found` and `nullfs_bundle_path`
+  -- all five present in the build this fleet runs (`7837864`), while `nullfs_type_names`,
+  `mount_attempt_binaries`, `resolved_helper` and `helper_override` arrive only at `5a62fea`
+  (macker build-45), which is why maclet's own candidate list stays as a fallback instead of
+  being deleted. Two rules decide how a published order is read, and they are not the same
+  rule. **Helpers are narrowed, never unioned:** build-41's own candidate list ends with
+  `/sbin/mount`, `/usr/sbin/mount`, `/bin/mount` and `/usr/bin/mount`, so an agent that read
+  "a helper resolved" as a nullfs capability would outvote a kernel answering `EPERM` at the
+  nullfs entry point -- the sysctl-oid mistake wearing a different hat. maclet keeps only the
+  `mount_null*` names, and its private list (which carries `/sbin/mount_null` and
+  `/usr/sbin/mount_null`, names no Macker build consults) is consulted only when the runtime
+  published no order at all. **Bundles are unioned:** mount(8) resolves a bundle by type name
+  through the system's own search paths, so a bundle that exists is reachable whoever
+  enumerated it -- and that union closed a live divergence in maclet's disfavour, because
+  maclet's list only ever carried `null.fs` while the name build-41 looks for first, and the
+  name this node's own refusal quotes first, is `nullfs.fs`. A node that grew `nullfs.fs`
+  would have been refused by maclet on a mount its own runtime could have taken. An unproven
+  yes is vetoed only when the runtime's own published claims are falsifiable and falsified --
+  it names a helper or a bundle as found and none of them are on disk -- and never on a claim
+  it published no facts for, which is the `MACKER_MOUNT_NULLFS` case: ignorance is not a
+  denial, and the runtime owns its mount path.
 - Two things maclet reports about the probe itself, both on the node log and neither in a
   Pod's status. `probe.unmount_error` is logged whatever the status says, because
   `write_accepted` is a verdict that both refuses and can leave the mount sitting on the
@@ -77,7 +100,12 @@ that capability in two stages:
   with the evidence that produced it — a probe status, an unproven `volumes` verdict, the
   help marker, or maclet's own reading of the OS — because a Macker too old to probe and a
   Macker refused by the kernel look identical in a Pod's status, and only one of them is
-  fixed by upgrading Macker. Macker reports its status both as a top-level `probe_status`
+  fixed by upgrading Macker. A `mount_refused` on a node that publishes no mount route is
+  worded as possibly a missing helper rather than a kernel verdict: mount(8) failing to exec
+  an absent bundle (exit 72, `exec /Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs:
+  No such file or directory`) reaches Macker as a refused mount until `9b5d2f3` (macker
+  build-47) classifies that shape as `helper_unavailable`, and a node log that calls a
+  blockage a verdict is how a node ends up recorded as holding an answer it never got. Macker reports its status both as a top-level `probe_status`
   and inside the `probe` record beside the mount facts; maclet reads either.
 - Carrying the runtime's `reason` verbatim is a deliberate inheritance, and its cost is
   accuracy: whatever Macker says about the mechanism becomes maclet's stated cause in a

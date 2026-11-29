@@ -992,6 +992,195 @@ func TestReadOnlyCapabilityFollowsTheProbeLadder(t *testing.T) {
 	}
 }
 
+// Macker publishes the mount route it looked for and the one it found (`search_paths`,
+// `nullfs_bundles`, `nullfs_bundle_found`, `nullfs_bundle_path`, `helpers` -- all present in
+// build-41, 7837864), so maclet reads them instead of holding a second copy of the order.
+// The narrowing is the part worth pinning: build-41's own candidate list ends with
+// /sbin/mount, /usr/sbin/mount, /bin/mount and /usr/bin/mount, which are the generic mount(8)
+// binaries present on every macOS install, and a node agent that read "a helper is listed" as
+// a nullfs capability would outvote a kernel that answers EPERM at the nullfs mount entry
+// point. The bundle half is the opposite case: maclet's own list only ever carried null.fs,
+// while the name build-41 looks for first is nullfs.fs, so a node that grew that bundle would
+// have been refused by maclet on a mount its runtime could have taken.
+func TestPublishedMackerRoutesAreReadNarrowlyForHelpersAndBroadlyForBundles(t *testing.T) {
+	// The shape build-41 answers on this fleet's node: searched everything, found nothing.
+	bundleless, ok := parseMackerReadOnlyVerdict([]byte(`{"read_only_supported":false,"mechanism":"none","probed":false,"probe_status":"not_requested","helpers":[],"search_paths":["/sbin/mount_nullfs","/usr/sbin/mount_nullfs","/usr/local/sbin/mount_nullfs","/sbin/mount","/usr/sbin/mount","/bin/mount","/usr/bin/mount"],"nullfs_bundles":["/Library/Filesystems/nullfs.fs","/Library/Filesystems/null.fs"],"nullfs_bundle_found":false,"nullfs_bundle_path":"","reason":"no helper"}`))
+	if !ok {
+		t.Fatal("build-41-shaped verdict did not parse")
+	}
+	if helpers := bundleless.nullfsHelperCandidates(); len(helpers) != 3 || helpers[0] != "/sbin/mount_nullfs" {
+		t.Errorf("nullfs helper candidates = %v, want the three mount_null* entries only", helpers)
+	}
+	for _, helper := range bundleless.nullfsHelperCandidates() {
+		if !isNullfsHelperName(helper) {
+			t.Errorf("%q is not a nullfs helper name but was kept as one", helper)
+		}
+	}
+	bundles := bundleless.nullfsBundleCandidates()
+	for _, want := range []string{"/Library/Filesystems/nullfs.fs", "/Library/Filesystems/null.fs", "/System/Library/Filesystems/null.fs"} {
+		found := false
+		for _, bundle := range bundles {
+			if bundle == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("bundle candidates = %v, want %q in them (Macker's name and maclet's own, unioned)", bundles, want)
+		}
+	}
+	seen := map[string]int{}
+	for _, bundle := range bundles {
+		seen[bundle]++
+	}
+	for bundle, times := range seen {
+		if times > 1 {
+			t.Errorf("bundle %q appears %d times in the candidate union", bundle, times)
+		}
+	}
+	// A node where a helper and the generic mount binary were both resolved: only the
+	// nullfs-shaped one counts as a nullfs helper, while both stay as existence claims.
+	resolved, _ := parseMackerReadOnlyVerdict([]byte(`{"read_only_supported":true,"mechanism":"mount_nullfs","helpers":["/sbin/mount_nullfs","/sbin/mount"],"search_paths":["/sbin/mount_nullfs","/sbin/mount"],"nullfs_bundle_found":true,"nullfs_bundle_path":"/Library/Filesystems/nullfs.fs"}`))
+	if helpers := resolved.publishedNullfsHelpers(); len(helpers) != 1 || helpers[0] != "/sbin/mount_nullfs" {
+		t.Errorf("published nullfs helpers = %v, want only /sbin/mount_nullfs", helpers)
+	}
+	claims := resolved.publishedRouteClaims()
+	if len(claims) != 3 {
+		t.Errorf("route claims = %v, want the resolved helper, the generic mount binary it also found, and the bundle it named", claims)
+	}
+	if confirmed := resolved.confirmedRouteClaims(func(string) bool { return false }); len(confirmed) != 0 {
+		t.Errorf("confirmed claims = %v, want none when nothing is on disk", confirmed)
+	}
+	// A build that published no route facts at all (an override helper named by
+	// MACKER_MOUNT_NULLFS on build-41, which has no helper_override field) makes no claims
+	// maclet can falsify, and ignorance is not a denial.
+	silent, _ := parseMackerReadOnlyVerdict([]byte(`{"read_only_supported":true,"mechanism":"helper","reason":"MACKER_MOUNT_NULLFS override"}`))
+	if claims := silent.publishedRouteClaims(); len(claims) != 0 {
+		t.Errorf("route claims = %v, want none from a verdict that published no route facts", claims)
+	}
+}
+
+// The one grant maclet can be handed with no mount behind it is an unproven `volumes` yes.
+// maclet does not veto that judgement on a hunch -- the runtime owns its own mount path -- but
+// it does veto it when the runtime's own published route claims are falsifiable and falsified:
+// it names a helper or a bundle as found and none of them are on this node. Forwarding that
+// would rest a Pod's status on a mount that cannot happen.
+func TestUnprovenReadOnlyGrantCannotRestOnAPublishedRouteThatIsAbsent(t *testing.T) {
+	root := t.TempDir()
+	binary := filepath.Join(root, "macker-routes")
+	refusedPlatform := &readOnlyPlatformProbe{exists: func(string) bool { return false }, kernelFeature: func(string) bool { return false }}
+	presentPlatform := &readOnlyPlatformProbe{exists: func(path string) bool { return path == "/Library/Filesystems/nullfs.fs" }, kernelFeature: func(string) bool { return true }}
+	for _, tc := range []struct {
+		name       string
+		verdict    string
+		platform   *readOnlyPlatformProbe
+		want       bool
+		wantDetail string
+		wantAbsent string
+	}{
+		{
+			name:       "helper named as found is not on this node",
+			verdict:    `{"read_only_supported":true,"mechanism":"mount_nullfs","helpers":["/sbin/mount_nullfs"],"search_paths":["/sbin/mount_nullfs","/sbin/mount"],"nullfs_bundle_found":false,"reason":"helper resolved on this node"}`,
+			platform:   refusedPlatform,
+			want:       false,
+			wantDetail: "maclet cannot confirm any mount route this Macker published: /sbin/mount_nullfs",
+		},
+		{
+			name:       "bundle named as found is on this node",
+			verdict:    `{"read_only_supported":true,"mechanism":"mount","helpers":[],"nullfs_bundle_found":true,"nullfs_bundle_path":"/Library/Filesystems/nullfs.fs","reason":"mount(8) can exec the bundle"}`,
+			platform:   presentPlatform,
+			want:       true,
+			wantAbsent: "cannot confirm",
+		},
+		{
+			name:       "a claim with no published route facts is not falsifiable, so it stands",
+			verdict:    `{"read_only_supported":true,"mechanism":"helper","reason":"MACKER_MOUNT_NULLFS override"}`,
+			platform:   refusedPlatform,
+			want:       true,
+			wantAbsent: "cannot confirm",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := "#!/bin/sh\n" +
+				"case \"$1 $2\" in\n" +
+				"'volumes --format') echo 'RESULT'; exit 0;;\n" +
+				"esac\n" +
+				"echo '    \thost path and container path, HOST:CONTAINER[:ro] (repeatable)'\n" +
+				"exit 2\n"
+			if err := os.WriteFile(binary, []byte(strings.Replace(script, "RESULT", tc.verdict, 1)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			manager := newWorkloadManager(nil, binary, "")
+			manager.readOnlyPlatform = tc.platform
+			if got := manager.supportsReadOnlyVolumes(); got != tc.want {
+				t.Fatalf("supportsReadOnlyVolumes() = %t, want %t", got, tc.want)
+			}
+			detail := manager.readOnlyVolumesRefusalDetail()
+			if tc.wantDetail != "" && !strings.Contains(detail, tc.wantDetail) {
+				t.Errorf("refusal detail = %q, want it to carry %q", detail, tc.wantDetail)
+			}
+			if tc.wantAbsent != "" && strings.Contains(detail, tc.wantAbsent) {
+				t.Errorf("refusal detail = %q, should not carry %q", detail, tc.wantAbsent)
+			}
+		})
+	}
+}
+
+// `mount_refused` on a Macker older than build-47 is also what mount(8) produces when it
+// cannot exec a bundle that is not installed (exit 72). The refusal is right either way; the
+// node log must not describe a blockage as a kernel verdict, because that is how a node gets
+// recorded as holding an answer it never obtained.
+func TestMountRefusedWithoutARouteIsNotDescribedAsAKernelVerdict(t *testing.T) {
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+
+	root := t.TempDir()
+	binary := filepath.Join(root, "macker-refused")
+	script := "#!/bin/sh\n" +
+		"case \"$1 $2 $3\" in\n" +
+		"'volumes --probe --format') echo 'PROBE'; exit 0;;\n" +
+		"esac\n" +
+		"echo '    \thost path and container path, HOST:CONTAINER[:ro] (repeatable)'\n" +
+		"exit 2\n"
+	probeJSON := `{"read_only_supported":false,"mechanism":"none","probed":true,"probe_status":"mount_refused","helpers":[],"search_paths":["/sbin/mount_nullfs","/sbin/mount"],"nullfs_bundle_found":false,"nullfs_bundle_path":"","reason":"mount reported: exec /Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs: No such file or directory"}`
+	if err := os.WriteFile(binary, []byte(strings.Replace(script, "PROBE", probeJSON, 1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		platform *readOnlyPlatformProbe
+		want     string
+		absent   string
+	}{
+		{
+			name:     "no route on this node",
+			platform: &readOnlyPlatformProbe{exists: func(string) bool { return false }, kernelFeature: func(string) bool { return false }},
+			want:     "it may be a missing helper rather than a kernel verdict",
+		},
+		{
+			name:     "a nullfs route really is here, so the refusal is read as the kernel answering",
+			platform: &readOnlyPlatformProbe{exists: func(path string) bool { return path == "/sbin/mount_nullfs" }, kernelFeature: func(string) bool { return true }},
+			absent:   "missing helper",
+		},
+	} {
+		manager := newWorkloadManager(nil, binary, "")
+		manager.readOnlyPlatform = tc.platform
+		if manager.supportsReadOnlyVolumes() {
+			t.Fatalf("%s: a mount_refused probe must not grant :ro", tc.name)
+		}
+		output := logged.String()
+		if tc.want != "" && !strings.Contains(output, tc.want) {
+			t.Errorf("%s: node log = %q, want it to say %q", tc.name, output, tc.want)
+		}
+		if tc.absent != "" && strings.Contains(output, tc.absent) {
+			t.Errorf("%s: node log = %q, should not call it a missing helper when the helper is present", tc.name, tc.absent)
+		}
+		logged.Reset()
+	}
+}
+
 // Macker's `guidance` paragraph is a checklist for whoever administers the node, and a
 // capability answer is re-probed every few minutes while it stays negative. maclet logs it
 // without the debug flag -- it is the only place an operator can read the runtime's reasoning

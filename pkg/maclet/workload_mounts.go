@@ -173,6 +173,39 @@ type mackerReadOnlyVerdict struct {
 	// the status in both places -- `probe_status` for a machine that reads one field,
 	// `status` inside `probe` next to the mount facts -- and the lifecycle detail only
 	// exists in the nested record.
+	// The mount-route facts Macker publishes about the node it runs on, in their current
+	// shape from build-41 (`7837864`). They exist so a node agent stops keeping its own copy
+	// of the mount path: an order duplicated across two repositories goes stale silently,
+	// and the stale copy then refuses on a node that can mount. Checked against the build-41
+	// tree field by field: `helpers`, `search_paths`, `nullfs_bundles`,
+	// `nullfs_bundle_found` and `nullfs_bundle_path` are all published there, while
+	// `nullfs_type_names`, `mount_attempt_binaries`, `resolved_helper` and `helper_override`
+	// are not -- those arrive at build-45 (`5a62fea`), so a maclet that read only the newer
+	// names would be blind on the build this fleet actually runs.
+	//
+	// `resolved_helper` is deliberately not consumed, and the reason is the point of this
+	// block. On a bundle-less macOS node Macker resolves its helper to `/sbin/mount` --
+	// mount(8), the generic mount binary, which build-41 lists in `mountHelperCandidatePaths`
+	// right behind the nullfs helpers. Reading "a helper resolved" as a capability grant
+	// would outvote a kernel that answers EPERM at the nullfs mount entry point, which is the
+	// same class of defect as granting on a sysctl oid. Only the nullfs-shaped entries mean
+	// what they appear to mean.
+	Helpers []string `json:"helpers"`
+	// SearchPaths is the candidate order Macker searched, nullfs helpers first and generic
+	// mount binaries second. It lists places looked at, not things found; `helpers` is the
+	// existence-filtered answer beside it.
+	SearchPaths []string `json:"search_paths"`
+	// NullfsBundles names the bundles Macker looks for. NullfsBundleFound is its statement
+	// that one exists on this node and NullfsBundlePath says which, both reported on a node
+	// that refuses too -- which is what makes them usable at admission time.
+	NullfsBundles     []string `json:"nullfs_bundles"`
+	NullfsBundleFound bool     `json:"nullfs_bundle_found"`
+	NullfsBundlePath  string   `json:"nullfs_bundle_path"`
+	// HelperOverride is the MACKER_MOUNT_NULLFS value when an operator has named a helper
+	// outright. Published from build-45 onward; its absence on build-41 is why maclet keeps
+	// trusting a runtime that publishes nothing it can check.
+	HelperOverride string `json:"helper_override"`
+
 	Probe struct {
 		Status string `json:"status"`
 		// UnmountError is non-empty when the probe created a mount on this node and could
@@ -182,6 +215,119 @@ type mackerReadOnlyVerdict struct {
 		UnmountError    string `json:"unmount_error"`
 		UnmountAttempts int    `json:"unmount_attempts"`
 	} `json:"probe"`
+}
+
+// isNullfsHelperName reports whether a candidate path names a nullfs mount helper rather
+// than a generic mount(8) binary. This filter is what keeps a published search order from
+// being misread as a capability: build-41's candidate list is /sbin/mount_nullfs,
+// /usr/sbin/mount_nullfs and /usr/local/sbin/mount_nullfs followed by /sbin/mount,
+// /usr/sbin/mount, /bin/mount and /usr/bin/mount, and that second half is present on every
+// macOS install there has ever been.
+func isNullfsHelperName(path string) bool {
+	return strings.HasPrefix(filepath.Base(strings.TrimSpace(path)), "mount_null")
+}
+
+// publishedNullfsHelpers are the nullfs-shaped helpers Macker says exist on this node, in
+// the order it resolved them. `helpers` is already existence-filtered by the binary that
+// would perform the mount, and maclet re-checks each path anyway: "the runtime found it"
+// and "it is there for this mount" are different claims, and only the second one licenses a
+// Pod's promise.
+func (v mackerReadOnlyVerdict) publishedNullfsHelpers() []string {
+	found := make([]string, 0, len(v.Helpers))
+	for _, candidate := range v.Helpers {
+		if isNullfsHelperName(candidate) {
+			found = append(found, strings.TrimSpace(candidate))
+		}
+	}
+	return found
+}
+
+// nullfsHelperCandidates is Macker's published candidate order narrowed to the nullfs
+// helpers. Empty means this Macker build published no order at all, and only then does a
+// caller fall back to maclet's own list. The narrowing matters: a node agent that unioned
+// its own list with the runtime's would grant `:ro` on a helper the runtime will never
+// consult, and the workload would fail at mount time -- the exact failure this gate exists
+// to prevent. maclet's list carries /sbin/mount_null and /usr/sbin/mount_null, which no
+// Macker build asks for, so on a node that publishes an order those entries are dropped
+// rather than added to it.
+func (v mackerReadOnlyVerdict) nullfsHelperCandidates() []string {
+	candidates := make([]string, 0, len(v.SearchPaths))
+	for _, candidate := range v.SearchPaths {
+		if isNullfsHelperName(candidate) {
+			candidates = append(candidates, strings.TrimSpace(candidate))
+		}
+	}
+	return candidates
+}
+
+// nullfsBundleCandidates is the union of the bundle names Macker looks for and the names
+// maclet knows. A union is honest here where it is sloppy for helpers, because mount(8)
+// resolves a filesystem bundle by type name through the system's own search paths, so a
+// bundle that exists is reachable by the runtime whether or not either list named it. It
+// also closes a divergence that was live in maclet's favour-less direction: maclet's list
+// only ever carried `null.fs`, while the name build-41 looks for first -- and the name this
+// node's own refusal quotes first -- is `nullfs.fs`. A node that grew that bundle would have
+// been refused by maclet on a mount path its own runtime could have taken.
+func (v mackerReadOnlyVerdict) nullfsBundleCandidates() []string {
+	combined := append(append([]string{}, v.NullfsBundles...), readOnlyNullfsBundles...)
+	candidates := make([]string, 0, len(combined))
+	seen := make(map[string]bool, len(combined))
+	for _, bundle := range combined {
+		bundle = strings.TrimSpace(bundle)
+		if bundle == "" || seen[bundle] {
+			continue
+		}
+		seen[bundle] = true
+		candidates = append(candidates, bundle)
+	}
+	return candidates
+}
+
+// publishedRouteClaims lists the positive mount-route statements this verdict makes: a
+// helper the runtime resolved, a bundle it found, or an override an operator named. An
+// empty list means this Macker build published nothing maclet can check, which is ignorance
+// rather than denial -- and the distinction decides whether maclet is allowed to outvote the
+// claim. A runtime that says "supported" and also publishes what it looked at, finding
+// nothing, is contradicting itself; a runtime that says "supported" and stays silent about
+// the route is the only authority available on its own mount path.
+func (v mackerReadOnlyVerdict) publishedRouteClaims() []string {
+	claims := make([]string, 0, len(v.Helpers)+len(v.NullfsBundles)+1)
+	for _, helper := range v.Helpers {
+		if helper = strings.TrimSpace(helper); helper != "" {
+			claims = append(claims, helper)
+		}
+	}
+	if bundle := strings.TrimSpace(v.NullfsBundlePath); bundle != "" {
+		claims = append(claims, bundle)
+	} else if v.NullfsBundleFound {
+		// Found, but this build did not name it: the candidates it published are what the
+		// claim rests on, so those are what maclet checks.
+		for _, bundle := range v.NullfsBundles {
+			if bundle = strings.TrimSpace(bundle); bundle != "" {
+				claims = append(claims, bundle)
+			}
+		}
+	}
+	if override := strings.TrimSpace(v.HelperOverride); override != "" {
+		claims = append(claims, override)
+	}
+	return claims
+}
+
+// confirmedRouteClaims is the subset of those claims maclet can see on this node with its
+// own stat. A claim about a helper or bundle that is not on disk is not a capability claim
+// maclet will forward to a Pod, because the Pod would find out at mount time.
+func (v mackerReadOnlyVerdict) confirmedRouteClaims(exists func(string) bool) []string {
+	if exists == nil {
+		return nil
+	}
+	confirmed := make([]string, 0, len(v.Helpers))
+	for _, claim := range v.publishedRouteClaims() {
+		if exists(claim) {
+			confirmed = append(confirmed, claim)
+		}
+	}
+	return confirmed
 }
 
 // probeStatus reads Macker's machine-readable verdict from whichever record carries it.
@@ -217,6 +363,16 @@ const (
 	mackerProbeEnforced   = "enforced"
 	mackerProbePrivilege  = "mount_not_attempted_privilege"
 	mackerProbeNotRequest = "not_requested"
+	// mackerProbeMountRefused carries a wording hazard. On macOS, mount(8) failing to exec
+	// an absent bundle helper -- exit 72, "exec /Library/Filesystems/nullfs.fs/Contents/
+	// Resources/mount_nullfs: No such file or directory" -- reaches Macker as a refused
+	// mount. Macker build-47 (`9b5d2f3`) classifies that as `helper_unavailable`; build-41,
+	// the build this fleet runs, still reports it as `mount_refused`. Both refuse, so no
+	// decision changes, but a node log that says the probe answered no on a node with no
+	// mount route at all is describing a kernel verdict nobody obtained. See
+	// readOnlyVolumeCapability, which words the answer around whichever reading the node's
+	// published route facts support.
+	mackerProbeMountRefused = "mount_refused"
 	// Anything else -- not_attempted_os, helper_unavailable, mount_refused,
 	// write_accepted, unmount_failed -- is the kernel or the runtime answering no, and
 	// maclet refuses :ro on that answer.

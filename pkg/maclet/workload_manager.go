@@ -243,7 +243,7 @@ func (m *workloadManager) readOnlyVolumeCapability() (bool, bool, string, string
 			// adopted) dies with the process and so cannot make that promise, which is why
 			// it is container hardening and not `:ro` capability -- it must keep arriving
 			// here, refusing, whatever its `read_only_supported` field says.
-			return false, true, m.readOnlyProbeRefusal(verdict), fmt.Sprintf("its probe (probe_status %q)", verdict.probeStatus())
+			return false, true, m.readOnlyProbeRefusal(verdict), m.readOnlyProbeAnsweredBy(verdict)
 		}
 	}
 	if verdict, ok := parseMackerReadOnlyVerdict(m.mackerHelpOutput("volumes", "--format", "json")); ok {
@@ -265,6 +265,80 @@ func (m *workloadManager) readOnlyVolumeCapability() (bool, bool, string, string
 	return supported, false, "", "its `run --help` marker, which is argument grammar and not a capability answer"
 }
 
+// readOnlyProbeAnsweredBy describes how maclet came to know a probe answer, for the node
+// log only. It is worded around the one status that can mean two different things on this
+// OS: a `mount_refused` from a Macker older than build-47 is also what mount(8) produces
+// when it cannot exec a bundle that is not installed (exit 72), which is a missing helper
+// rather than a kernel saying no. maclet's decision is a refusal either way; what it must
+// not do is describe a blockage as a verdict, because that is how a node ends up recorded as
+// having a kernel answer it never got.
+func (m *workloadManager) readOnlyProbeAnsweredBy(verdict mackerReadOnlyVerdict) string {
+	answeredBy := fmt.Sprintf("its probe (probe_status %q)", verdict.probeStatus())
+	if verdict.probeStatus() != mackerProbeMountRefused {
+		return answeredBy
+	}
+	if m.readOnlyMountRouteAvailable(verdict) {
+		return answeredBy
+	}
+	return answeredBy + ", on a node that publishes no nullfs mount route: on macOS that status is also what mount(8) reports when it cannot exec an absent bundle helper, so it may be a missing helper rather than a kernel verdict (Macker 9b5d2f3 reports this shape as \"helper_unavailable\"; this build does not)"
+}
+
+// readOnlyPathExists exposes the platform probe's presence check to the claim check above,
+// honouring an injected probe the same way the OS reading does.
+func (m *workloadManager) readOnlyPathExists() func(string) bool {
+	probe := m.readOnlyPlatform
+	if probe == nil {
+		defaultProbe := defaultReadOnlyPlatformProbe()
+		probe = &defaultProbe
+	}
+	return probe.exists
+}
+
+// readOnlyMountRouteAvailable answers the OS question maclet's gate asks -- is there a route
+// the installed runtime can take to a read-only null mount -- from the route facts that
+// runtime publishes rather than from a copy of its search order held in this repository.
+//
+// Helpers and bundles are treated differently on purpose, and the difference is the line
+// between reading a published order and misreading it. Helper candidates come from the
+// runtime's own order, narrowed to the nullfs names, and maclet's private list is consulted
+// only when the runtime published no order at all: unioning the two would let maclet grant
+// on /sbin/mount_null, which no Macker build consults, so the workload would fail at mount
+// time. Bundles are unioned, because mount(8) resolves a bundle by type name through the
+// system's own search paths, so a bundle that exists is reachable whoever enumerated it.
+func (m *workloadManager) readOnlyMountRouteAvailable(verdict mackerReadOnlyVerdict) bool {
+	probe := m.readOnlyPlatform
+	if probe == nil {
+		defaultProbe := defaultReadOnlyPlatformProbe()
+		probe = &defaultProbe
+	}
+	for _, helper := range verdict.publishedNullfsHelpers() {
+		if probe.exists(helper) {
+			return true
+		}
+	}
+	candidates := verdict.nullfsHelperCandidates()
+	if len(candidates) == 0 {
+		// Nothing published an order: this Macker predates the published fields, so
+		// maclet's own candidates are the only knowledge available. They are a fallback,
+		// not the reading, and the moment the runtime answers, its order wins.
+		candidates = readOnlyNullfsHelpers
+	}
+	for _, helper := range candidates {
+		if probe.exists(helper) {
+			return true
+		}
+	}
+	if bundle := strings.TrimSpace(verdict.NullfsBundlePath); bundle != "" && probe.exists(bundle) {
+		return true
+	}
+	for _, bundle := range verdict.nullfsBundleCandidates() {
+		if probe.exists(bundle) {
+			return true
+		}
+	}
+	return false
+}
+
 // readOnlyVerdictDecision turns an unproven `macker volumes` answer into maclet's
 // decision. caveat, when set, is appended so an operator reading a Pending Pod knows the
 // answer was never tested against the kernel. answeredBy describes how maclet came to know
@@ -273,6 +347,26 @@ func (m *workloadManager) readOnlyVerdictDecision(verdict mackerReadOnlyVerdict,
 	m.logMackerReadOnlyGuidance(verdict.Guidance)
 	reason := strings.TrimSpace(verdict.Reason)
 	if verdict.ReadOnlySupported {
+		// An unproven yes is the runtime's judgement about what it can resolve, and it is the
+		// only grant maclet can be handed with no mount behind it. maclet does not veto that
+		// judgement on a hunch -- the runtime owns its own mount path, including a vendored
+		// helper maclet has no way to name -- but it does veto it when the runtime's own
+		// published route claims are falsifiable and falsified: it lists a helper or a bundle
+		// as found and neither is on this node, or it publishes a route report that found
+		// nothing while still claiming support. Forwarding that would put a Pod's Pending
+		// status on top of a mount that cannot happen, which is the failure this gate exists
+		// to prevent. Where a build publishes no route facts at all, maclet has no evidence to
+		// weigh and the claim stands: that is the MACKER_MOUNT_NULLFS case, and ignorance is
+		// not a denial. A probe that answered `enforced` returned earlier than this and is
+		// untouched: that answer is a mount the kernel already refused a write inside.
+		claims := verdict.publishedRouteClaims()
+		if len(claims) > 0 && len(verdict.confirmedRouteClaims(m.readOnlyPathExists())) == 0 {
+			log.Printf("macker reports it can enforce read-only volumes here, but every mount route it published for this node is absent here -- it named %s and maclet finds none of them -- so maclet is refusing :ro instead of forwarding the claim", strings.Join(claims, ", "))
+			if reason == "" {
+				reason = "Macker reports it can enforce read-only volumes here, but the mount routes it published are not present on this node"
+			}
+			return false, true, reason + " (maclet cannot confirm any mount route this Macker published: " + strings.Join(claims, ", ") + ")", answeredBy
+		}
 		if reason == "" {
 			reason = fmt.Sprintf("Macker reports it can enforce read-only volumes here via %q", verdict.Mechanism)
 		}

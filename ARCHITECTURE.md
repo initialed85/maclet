@@ -296,7 +296,12 @@ kernel; and where the installed Macker cannot answer at all, maclet falls back t
 `HOST:CONTAINER[:ro]` usage marker (contract/version) plus its own look for a nullfs mount
 route (a helper, or a `null.fs` mount bundle; the `vfs.generic.nullfs` oid is read for
 wording only and never grants, because `vfs.generic` lists tunables rather than filesystems
-and registration is not mountability). Macker's
+and registration is not mountability). Where Macker does answer, the mount route is read
+from what it publishes -- `helpers`, `search_paths`, `nullfs_bundles`, `nullfs_bundle_found`
+and `nullfs_bundle_path`, all five present in build-41 (`7837864`) -- with the helper names
+narrowed to `mount_null*` so a generic `/sbin/mount` is never read as a nullfs capability,
+and with an unproven yes vetoed only when the routes that build named as found are absent
+from the node. Macker's
 `reason` is carried verbatim into the Pod's refusal; its `guidance` field is a
 node-operator checklist, so maclet logs it and keeps it out of the Pod's status. Macker
 then enforces a node-wide read-only nullfs mount for the volume's lifetime (privileged,

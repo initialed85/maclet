@@ -423,8 +423,12 @@ including a vendored helper named by `MACKER_MOUNT_NULLFS`. Where an older Macke
 cannot answer, maclet falls back to probing whether `macker run --help` advertises
 `HOST:CONTAINER[:ro]` (a contract/version check: a negative answer is re-probed
 after 5 minutes, so a Macker upgrade heals a joined node) and then checking that
-the OS provides nullfs -- a helper (`/sbin/mount_nullfs`, `/sbin/mount_null`) or a
-`null.fs` mount bundle for `mount(8)` to exec. A kernel sysctl oid is read for wording
+the OS provides nullfs -- a helper Macker would actually consult, or a filesystem bundle
+(`nullfs.fs` or `null.fs`) for `mount(8)` to exec. Where Macker answers, that route is read
+from what it publishes (`helpers`, `search_paths`, `nullfs_bundles`, `nullfs_bundle_found`,
+`nullfs_bundle_path`) narrowed to the `mount_null*` helper names, so a generic `/sbin/mount`
+being present is never mistaken for a nullfs capability; maclet's own helper list is the
+fallback for a Macker too old to publish one. A kernel sysctl oid is read for wording
 only and never grants: `vfs.generic` lists tunables rather than filesystems (it omits
 `devfs`, which mounts and unmounts cleanly on this node), and being registered is not the
 same as being mountable -- this macOS registers `nullfs` and still refuses the mount. Both
